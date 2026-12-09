@@ -305,3 +305,103 @@ def test_forward_transform_matches_serial_scipy(ndim, kind, grid_mode):
         f"Forward {kind} mismatch on ranks {[rank for rank in failures if rank is not None]} "
         f"(ndim={ndim}, mode={grid_mode})"
     )
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+@pytest.mark.parametrize("kind", ["fft", "dct", "dst"])
+@pytest.mark.parametrize("cache", [True, False])
+def test_repeated_transforms_workspace_ownership(ndim, kind, cache):
+    """Alternate resolutions and precisions on a long-lived MPI instance."""
+    mpi = shift.mpiutils.MPI(cache_send_buffers=cache)
+    forward = getattr(shift.cart, f"mpi_{kind}{ndim}D")
+    backward = getattr(shift.cart, f"mpi_i{kind}{ndim}D")
+    retained_outputs = []
+    checks = []
+    for mode, dtype, seed in [
+        ("equal_rectangular", np.float32, 1),
+        ("equal_rectangular", np.float32, 2),
+        ("unequal_rectangular", np.float64, 3),
+        ("equal_scalar", np.float64, 4),
+        ("equal_rectangular", np.float32, 5),
+    ]:
+        ngrid, shape = _redistribution_grid(mpi.size, ndim, mode)
+        global_data = np.random.default_rng(seed).normal(size=shape).astype(dtype)
+        x1, x2 = mpi.split(shape[0])
+        y1, y2 = mpi.split(shape[1])
+        # Strided input, with exactly the expected local shape.
+        original = global_data[x1[mpi.rank]:x2[mpi.rank]]
+        storage = np.empty((*original.shape[:-1], 2 * original.shape[-1]), dtype=dtype)
+        local = storage[..., ::2]
+        local[...] = original
+        spectrum = forward(local, list(shape), ngrid, mpi)
+        recovered = backward(spectrum, list(shape), ngrid, mpi)
+        reference = {"fft": scfft.fftn, "dct": scfft.dctn, "dst": scfft.dstn}[kind](global_data)
+        reference *= (2.0 * np.pi) ** (-ndim / 2)
+        tolerance = 5e-6 if dtype == np.float32 else 1e-11
+        checks.extend([
+            np.allclose(spectrum, reference[:, y1[mpi.rank]:y2[mpi.rank]],
+                        rtol=tolerance, atol=tolerance),
+            np.allclose(recovered, original, rtol=tolerance, atol=tolerance),
+            np.array_equal(local, original),
+            spectrum.dtype == (np.dtype(dtype) if kind != "fft" else
+                               np.dtype(np.complex64 if dtype == np.float32 else np.complex128)),
+        ])
+        retained_outputs.extend([(spectrum, spectrum.copy()), (recovered, recovered.copy())])
+    checks.extend(np.array_equal(output, snapshot) for output, snapshot in retained_outputs)
+    checks.append((mpi.send_workspace_nbytes > 0) == (cache and mpi.size > 1))
+    mpi.release_send_workspace()
+    checks.append(mpi.send_workspace_nbytes == 0)
+    failures = mpi.comm.allgather(not all(checks))
+    assert not any(failures), f"Repeated {kind} failed on ranks {failures}"
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+@pytest.mark.parametrize("mode", ["equal_rectangular", "unequal_rectangular", "empty_slabs"])
+def test_redistribution_workspace_reuse_and_ownership(ndim, dtype, mode):
+    mpi = shift.mpiutils.MPI()
+    if mode == "empty_slabs":
+        shape = (max(1, mpi.size - 1), max(1, mpi.size - 2)) + ((3,) if ndim == 3 else ())
+        ngrid = list(shape)
+    else:
+        ngrid, shape = _redistribution_grid(mpi.size, ndim, mode)
+    forward = getattr(shift.cart, f"redistribute_forward_{ndim}D")
+    backward = getattr(shift.cart, f"redistribute_backward_{ndim}D")
+    x1, x2 = mpi.split(shape[0])
+    y1, y2 = mpi.split(shape[1])
+    saved = []
+    addresses = []
+    original_alltoall, original_alltoallv = mpi.Alltoall, mpi.Alltoallv
+
+    def record_alltoall(send, recv):
+        addresses.append(send.ctypes.data)
+        return original_alltoall(send, recv)
+
+    def record_alltoallv(send, *args):
+        addresses.append(send.ctypes.data)
+        return original_alltoallv(send, *args)
+
+    mpi.Alltoall, mpi.Alltoallv = record_alltoall, record_alltoallv
+    checks = []
+    for seed in range(3):
+        values = np.arange(np.prod(shape)).reshape(shape) + seed * 100
+        if np.issubdtype(dtype, np.complexfloating):
+            values = values + 1j * (values + 3)
+        values = values.astype(dtype)
+        local = values[x1[mpi.rank]:x2[mpi.rank]].copy()
+        y = forward(local, ngrid, mpi)
+        x = backward(y, ngrid, mpi)
+        checks.extend([np.array_equal(y, values[:, y1[mpi.rank]:y2[mpi.rank]]),
+                       np.array_equal(x, local),
+                       np.array_equal(local, values[x1[mpi.rank]:x2[mpi.rank]])])
+        saved.extend([(y, y.copy()), (x, x.copy())])
+    # Unequal x/y slabs can need different capacities in the two directions;
+    # after the first pair the shared allocation must be large enough for both.
+    if mpi.size > 1 and mode != "empty_slabs":
+        checks.append(len(set(addresses[2:])) == 1)
+    if mpi.size == 1:
+        checks.append(mpi.send_workspace_nbytes == 0)
+    mpi.release_send_workspace()
+    checks.extend(np.array_equal(a, b) for a, b in saved)
+    failures = mpi.comm.allgather(not all(checks))
+    assert not any(failures), f"Redistribution ownership/reuse failed: {failures}"

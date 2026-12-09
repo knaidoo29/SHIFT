@@ -228,4 +228,5 @@ Cartesian MPI FFT API
   :maxdepth: 2
 
   api_mpi_cart
+  mpi_workspaces
 

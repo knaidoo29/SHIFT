@@ -1,5 +1,8 @@
 import numpy as np
 
+from contextlib import contextmanager
+from operator import index
+from threading import Lock
 from typing import Any, Tuple, Optional, Union
 
 
@@ -29,9 +32,17 @@ def get_MPI_loop_size(loop_size: int, MPI_size: int) -> int:
 class MPI:
 
 
-    def __init__(self):
+    def __init__(self, cache_send_buffers=True, max_send_buffer_bytes=None):
         """
-        Initialises MPI.
+        Initialises MPI with an optional persistent send workspace.
+
+        Parameters
+        ----------
+        cache_send_buffers : bool, optional
+            Retain one reusable send allocation. Default is True.
+        max_send_buffer_bytes : int or None, optional
+            Maximum retained workspace bytes per rank. None means no byte
+            limit. See ``configure_send_workspace`` for memory semantics.
         """
         from mpi4py import MPI as mpi
 
@@ -41,6 +52,113 @@ class MPI:
         self.size = self.comm.Get_size()
         self.loop_size = None
         self.mpi_info = "Proc " + str(self.rank + 1) + " of " + str(self.size)
+        self._send_workspace = None
+        self._send_workspace_lock = Lock()
+        self.configure_send_workspace(cache_send_buffers, max_send_buffer_bytes)
+
+
+    @contextmanager
+    def _send_workspace_guard(self):
+        if not self._send_workspace_lock.acquire(blocking=False):
+            raise RuntimeError("The MPI send workspace is already in use.")
+        try:
+            yield
+        finally:
+            self._send_workspace_lock.release()
+
+
+    def configure_send_workspace(self, cache=True, max_bytes=None):
+        """Configure send workspace retention on this rank.
+
+        Parameters
+        ----------
+        cache : bool, optional
+            Retain one reusable send allocation. Default is True.
+        max_bytes : int or None, optional
+            Maximum retained bytes per rank. None means no byte limit;
+            requests above the limit use a temporary allocation. A value
+            of zero disables retention. Changing configuration releases
+            any retained allocation that exceeds the new limit.
+
+        Notes
+        -----
+        This is a local operation; apply the desired configuration on every
+        rank. Configuration and release are prohibited during workspace use.
+        """
+        if max_bytes is not None:
+            max_bytes = index(max_bytes)
+            if max_bytes < 0:
+                raise ValueError("max_bytes must be non-negative.")
+        with self._send_workspace_guard():
+            self._cache_send_buffers = bool(cache)
+            self._max_send_buffer_bytes = max_bytes
+            if not cache or (
+                max_bytes is not None and self.send_workspace_nbytes > max_bytes
+            ):
+                self._send_workspace = None
+
+
+    @property
+    def send_workspace_nbytes(self):
+        """Number of bytes retained in this rank's send workspace."""
+        return 0 if self._send_workspace is None else self._send_workspace.nbytes
+
+
+    def release_send_workspace(self):
+        """Drop the cached send allocation without changing cache settings.
+
+        No workspace may be active. Memory registration and allocator caches
+        are managed by MPI and NumPy, so process RSS need not fall immediately.
+        """
+        with self._send_workspace_guard():
+            self._send_workspace = None
+
+
+    @contextmanager
+    def send_workspace(self, shape, dtype):
+        """Borrow a contiguous send buffer until blocking communication ends.
+
+        A single allocation is shared across shapes and non-object dtypes.
+        Requests fitting its byte capacity reuse the same base address; larger
+        requests replace it without geometric over-allocation. Oversized or
+        disabled-cache requests are temporary and do not evict the cache.
+        Single-rank requests are also temporary.
+
+        The contents are uninitialised. Fill the buffer before sending it.
+        Neither the buffer nor any view may escape this context as an output,
+        and asynchronous communication must finish before leaving the context.
+        Nested or concurrent use on the same MPI instance raises RuntimeError.
+        This guard does not make other MPI operations thread-safe or ensure
+        collective ordering across ranks.
+        """
+        dtype = np.dtype(dtype)
+        if dtype.hasobject:
+            raise TypeError("Object dtypes cannot be transferred as raw bytes.")
+        shape = (index(shape),) if np.isscalar(shape) else tuple(map(index, shape))
+        if any(length < 0 for length in shape):
+            raise ValueError("Workspace dimensions must be non-negative.")
+        # Python integer arithmetic avoids overflow for large grid sizes.
+        nelements = 1
+        for length in shape:
+            nelements *= length
+        nbytes = nelements * dtype.itemsize
+
+        with self._send_workspace_guard():
+            retain = (
+                self.size > 1
+                and self._cache_send_buffers
+                and (self._max_send_buffer_bytes is None
+                     or nbytes <= self._max_send_buffer_bytes)
+                and nbytes > 0
+            )
+            if not retain:
+                yield np.empty(shape, dtype=dtype)
+            else:
+                if self.send_workspace_nbytes < nbytes:
+                    # Release the old allocation before allocating its replacement.
+                    self._send_workspace = None
+                    self._send_workspace = np.empty(nbytes, dtype=np.uint8)
+                yield self._send_workspace[:nbytes].view(dtype).reshape(shape)
 
 
     def Barrier(self):
