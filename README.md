@@ -106,6 +106,8 @@ To use the `MPI` functionality please take a look at the documentation which ins
 
 In depth documentation and tutorials are provided [here](https://shift.readthedocs.io/).
 
+Release notes and changes in development are recorded in the [changelog](CHANGELOG.md).
+
 ## License
 
 SHIFT is released under the MIT License. See [LICENSE](LICENSE) for details.

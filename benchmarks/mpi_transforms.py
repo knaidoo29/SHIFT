@@ -37,8 +37,11 @@ class Timings:
     @contextmanager
     def instrument(self, mpi, ndim, kind):
         originals = {}
-        for name in (f'slab_{kind}1D', f'slab_i{kind}1D',
-                     f'redistribute_forward_{ndim}D', f'redistribute_backward_{ndim}D'):
+        names = [f'slab_{kind}1D', f'slab_i{kind}1D',
+                 f'redistribute_forward_{ndim}D', f'redistribute_backward_{ndim}D']
+        if kind == 'rfft':
+            names.extend(['slab_fft1D', 'slab_ifft1D'])
+        for name in names:
             originals[name] = getattr(transforms, name)
             phase = 'local' if name.startswith('slab_') else 'redistribution'
             setattr(transforms, name, self.wrap(originals[name], phase))
@@ -72,7 +75,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--grid', nargs='+', type=int, default=[64, 64, 64])
     parser.add_argument('--dtype', choices=['float32', 'float64'], default='float32')
-    parser.add_argument('--kind', choices=['fft', 'dct', 'dst'], default='fft')
+    parser.add_argument('--kind', choices=['fft', 'rfft', 'dct', 'dst'], default='fft')
     parser.add_argument('--cache', choices=['both', 'cached', 'uncached'], default='both')
     parser.add_argument('--max-bytes', type=int, default=None,
                         help='Maximum cached bytes per rank')

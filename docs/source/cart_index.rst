@@ -180,4 +180,5 @@ Cartesian FFT API
   :maxdepth: 2
 
   api_cart
+  real_fft
 

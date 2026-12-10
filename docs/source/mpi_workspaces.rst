@@ -3,7 +3,7 @@ Persistent MPI send workspaces
 
 Distributed FFTs, DSTs and DCTs redistribute x slabs to y slabs and back.
 Repeatedly allocating the packed send array can make communication expensive.
-COSMA8 experiments with a 1536 cubed complex64 mesh and 256 ranks measured
+Experiments with a 1536 cubed complex64 mesh and 256 ranks measured
 approximately 2.44 seconds per forward exchange with fresh send allocations,
 versus 0.38 seconds with reused send memory. Memory registration caching may
 explain this difference, but the mechanism has not been established. These
@@ -106,8 +106,7 @@ From the repository root, using an environment with SHIFT and mpi4py available::
     export MKL_NUM_THREADS=1
     mpiexec -n 3 python -m benchmarks.mpi_transforms --grid 48 36 24
 
-For the COSMA8 investigation, allocate the appropriate nodes and launch one rank
-per physical core using the site's launcher. Run the following payload at
+Run the following payload at
 128 ranks on one node, 128 and 256 ranks on two nodes, and 512 ranks on four
 nodes::
 
@@ -138,9 +137,7 @@ adds a barrier before each complete transform but none inside it. Instrumentatio
 only wraps the actual transform/redistribution/collective functions; it does not
 replace their algorithms. It also reports retained bytes globally and on the
 largest rank, plus the maximum absolute reconstruction error. It generates only
-local inputs and never gathers a global mesh. Small local runs validate the
-benchmark, not the COSMA8 communication-time target of approximately 0.4--0.5
-seconds at 256 ranks.
+local inputs and never gathers a global mesh.
 
 Regression tests
 ----------------

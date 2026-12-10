@@ -26,6 +26,25 @@ Forward/Backward Transforms
 .. autofunction:: shift.cart.mpi_fft3D
 .. autofunction:: shift.cart.mpi_ifft3D
 
+
+Real-to-complex FFT with MPI
+----------------------------
+
+Fourier grids
+^^^^^^^^^^^^^
+
+.. autofunction:: shift.cart.mpi_kgrid1D_rfft
+.. autofunction:: shift.cart.mpi_kgrid2D_rfft
+.. autofunction:: shift.cart.mpi_kgrid3D_rfft
+
+Forward/Backward Transforms
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. autofunction:: shift.cart.mpi_rfft2D
+.. autofunction:: shift.cart.mpi_irfft2D
+.. autofunction:: shift.cart.mpi_rfft3D
+.. autofunction:: shift.cart.mpi_irfft3D
+
 DCT with MPI
 ------------
 

@@ -1291,7 +1291,7 @@ class MPI:
                     else np.min(data)
                 )
 
-            elif np.issubdtype(data.dtype, np.bool_):
+            else:  # Only bool remains after dtype validation above.
                 local_min = True if data.size == 0 else np.min(data)
 
             sendbuf = np.array([local_min], dtype=data.dtype)
@@ -1342,7 +1342,7 @@ class MPI:
                     else np.max(data)
                 )
 
-            elif np.issubdtype(data.dtype, np.bool_):
+            else:  # Only bool remains after dtype validation above.
                 local_max = False if data.size == 0 else np.max(data)
 
             sendbuf = np.array([local_max], dtype=data.dtype)
