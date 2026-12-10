@@ -39,6 +39,27 @@ Forward/Backward Transforms
 .. autofunction:: shift.cart.fft3D
 .. autofunction:: shift.cart.ifft3D
 
+
+Real-to-complex FFT
+-------------------
+
+Fourier grids
+^^^^^^^^^^^^^
+
+.. autofunction:: shift.cart.kgrid1D_rfft
+.. autofunction:: shift.cart.kgrid2D_rfft
+.. autofunction:: shift.cart.kgrid3D_rfft
+
+Forward/Backward Transforms
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. autofunction:: shift.cart.rfft1D
+.. autofunction:: shift.cart.irfft1D
+.. autofunction:: shift.cart.rfft2D
+.. autofunction:: shift.cart.irfft2D
+.. autofunction:: shift.cart.rfft3D
+.. autofunction:: shift.cart.irfft3D
+
 DCT
 ---
 

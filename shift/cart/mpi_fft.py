@@ -3,6 +3,9 @@ import scipy.fft as scfft
 
 from typing import Union
 
+from .fft import rfft1D, irfft1D
+from .utils import _rfft_geometry
+
 
 def slab_fft1D(
     f_real: np.ndarray, boxsize: float, ngrid: int, axis: int = -1
@@ -233,113 +236,114 @@ def redistribute_forward_2D(
             f"received {f.shape}."
         )
 
+    if MPI.size == 1:
+        return np.array(f, copy=True, order="C")
+
     equal_splits = (
         np.all(nxs == nxs[0])
         and np.all(nys == nys[0])
     )
 
-    if equal_splits:
-        # (nx, Ny)
-        #   -> (nx, P, ny)
-        #   -> (P, nx, ny)
-        #
-        # The first axis identifies the destination rank.
-        sendbuf = np.ascontiguousarray(
-            f.reshape(nx, MPI.size, ny)
-             .transpose(1, 0, 2)
+    send_shape = (MPI.size, nx, ny) if equal_splits else (f.size,)
+    with MPI.send_workspace(send_shape, f.dtype) as sendbuf:
+        if equal_splits:
+            # (nx, Ny)
+            #   -> (nx, P, ny)
+            #   -> (P, nx, ny)
+            #
+            # The first axis identifies the destination rank.
+            source = (
+                f.reshape(nx, MPI.size, ny)
+                 .transpose(1, 0, 2)
+            )
+            np.copyto(sendbuf, source)
+
+            recvbuf = np.empty_like(sendbuf)
+
+            MPI.Alltoall(
+                sendbuf,
+                recvbuf,
+            )
+
+            # The first axis now identifies the source rank.
+            # Source-rank ordering is the same as global x ordering.
+            return recvbuf.reshape(
+                xngrid,
+                ny,
+            )
+
+        # Number of scalar elements sent to each destination rank.
+        sendcounts = (
+            nx * nys
+        ).astype(np.int64)
+
+        senddispls = np.zeros(
+            MPI.size,
+            dtype=np.int64,
+        )
+        senddispls[1:] = np.cumsum(
+            sendcounts[:-1]
         )
 
-        recvbuf = np.empty_like(sendbuf)
+        # Pack the y-slab belonging to each destination rank.
+        for dest in range(MPI.size):
+            start = senddispls[dest]
+            stop = start + sendcounts[dest]
 
-        MPI.Alltoall(
+            block = (
+                f[
+                    :,
+                    ysplits1[dest]:ysplits2[dest],
+                ]
+            )
+            np.copyto(sendbuf[start:stop].reshape(nx, nys[dest]), block)
+
+        # This rank receives one x-slab contribution from every source rank.
+        recvcounts = (
+            nxs * ny
+        ).astype(np.int64)
+
+        recvdispls = np.zeros(
+            MPI.size,
+            dtype=np.int64,
+        )
+        recvdispls[1:] = np.cumsum(
+            recvcounts[:-1]
+        )
+
+        recvbuf = np.empty(
+            int(np.sum(recvcounts)),
+            dtype=f.dtype,
+        )
+
+        MPI.Alltoallv(
             sendbuf,
+            sendcounts,
+            senddispls,
             recvbuf,
+            recvcounts,
+            recvdispls,
         )
 
-        # The first axis now identifies the source rank.
-        # Source-rank ordering is the same as global x ordering.
-        return recvbuf.reshape(
-            xngrid,
-            ny,
+        fnew = np.empty(
+            (xngrid, ny),
+            dtype=f.dtype,
         )
 
-    # Number of scalar elements sent to each destination rank.
-    sendcounts = (
-        nx * nys
-    ).astype(np.int64)
+        # Reconstruct global x ordering from source-rank contributions.
+        for source in range(MPI.size):
+            start = recvdispls[source]
+            stop = start + recvcounts[source]
 
-    senddispls = np.zeros(
-        MPI.size,
-        dtype=np.int64,
-    )
-    senddispls[1:] = np.cumsum(
-        sendcounts[:-1]
-    )
+            fnew[
+                xsplits1[source]:xsplits2[source],
+                :
+            ] = recvbuf[start:stop].reshape(
+                nxs[source],
+                ny,
+            )
 
-    sendbuf = np.empty(
-        int(np.sum(sendcounts)),
-        dtype=f.dtype,
-    )
-
-    # Pack the y-slab belonging to each destination rank.
-    for dest in range(MPI.size):
-        start = senddispls[dest]
-        stop = start + sendcounts[dest]
-
-        sendbuf[start:stop] = (
-            f[
-                :,
-                ysplits1[dest]:ysplits2[dest],
-            ]
-            .reshape(-1)
-        )
-
-    # This rank receives one x-slab contribution from every source rank.
-    recvcounts = (
-        nxs * ny
-    ).astype(np.int64)
-
-    recvdispls = np.zeros(
-        MPI.size,
-        dtype=np.int64,
-    )
-    recvdispls[1:] = np.cumsum(
-        recvcounts[:-1]
-    )
-
-    recvbuf = np.empty(
-        int(np.sum(recvcounts)),
-        dtype=f.dtype,
-    )
-
-    MPI.Alltoallv(
-        sendbuf,
-        sendcounts,
-        senddispls,
-        recvbuf,
-        recvcounts,
-        recvdispls,
-    )
-
-    fnew = np.empty(
-        (xngrid, ny),
-        dtype=f.dtype,
-    )
-
-    # Reconstruct global x ordering from source-rank contributions.
-    for source in range(MPI.size):
-        start = recvdispls[source]
-        stop = start + recvcounts[source]
-
-        fnew[
-            xsplits1[source]:xsplits2[source],
-            :
-        ] = recvbuf[start:stop].reshape(
-            nxs[source],
-            ny,
-        )
-
-    return fnew
+        return fnew
 
 
 def redistribute_forward_3D(
@@ -387,107 +391,108 @@ def redistribute_forward_3D(
             f"received {f.shape}."
         )
 
+    if MPI.size == 1:
+        return np.array(f, copy=True, order="C")
+
     # Fast path: equal x and y slab widths.
     equal_splits = (
         np.all(nxs == nxs[0])
         and np.all(nys == nys[0])
     )
 
-    if equal_splits:
+    send_shape = (MPI.size, nx, ny, zngrid) if equal_splits else (f.size,)
+    with MPI.send_workspace(send_shape, f.dtype) as sendbuf:
+        if equal_splits:
 
-        # (nx, Ny, Nz)
-        #       ↓
-        # (nx, P, ny, Nz)
-        #       ↓ transpose
-        # (P, nx, ny, Nz)
-        #
-        # First axis now identifies destination rank.
-        sendbuf = np.ascontiguousarray(
-            f.reshape(nx, MPI.size, ny, zngrid)
-             .transpose(1, 0, 2, 3)
+            # (nx, Ny, Nz)
+            #       ↓
+            # (nx, P, ny, Nz)
+            #       ↓ transpose
+            # (P, nx, ny, Nz)
+            #
+            # First axis now identifies destination rank.
+            source = (
+                f.reshape(nx, MPI.size, ny, zngrid)
+                 .transpose(1, 0, 2, 3)
+            )
+            np.copyto(sendbuf, source)
+
+            recvbuf = np.empty_like(sendbuf)
+
+            MPI.Alltoall(sendbuf, recvbuf)
+
+            # First axis of recvbuf now identifies source rank.
+            # Source-rank ordering is exactly global x ordering.
+            return recvbuf.reshape(
+                xngrid,
+                ny,
+                zngrid,
+            )
+
+        # General path for unequal slab widths.
+        sendcounts = (
+            nx * nys * zngrid
+        ).astype(np.int64)
+
+        senddispls = np.zeros(MPI.size, dtype=np.int64)
+        senddispls[1:] = np.cumsum(sendcounts[:-1])
+
+        # Pack each destination y-slab contiguously.
+        for dest in range(MPI.size):
+            start = senddispls[dest]
+            stop = start + sendcounts[dest]
+
+            block = (
+                f[:, ysplits1[dest]:ysplits2[dest], :]
+            )
+            np.copyto(sendbuf[start:stop].reshape(nx, nys[dest], zngrid), block)
+
+        # This rank owns ny rows in y after the redistribution.
+        # Each source contributes its own x slab.
+        recvcounts = (
+            nxs * ny * zngrid
+        ).astype(np.int64)
+
+        recvdispls = np.zeros(MPI.size, dtype=np.int64)
+        recvdispls[1:] = np.cumsum(recvcounts[:-1])
+
+        recvbuf = np.empty(
+            int(np.sum(recvcounts)),
+            dtype=f.dtype,
         )
 
-        recvbuf = np.empty_like(sendbuf)
-
-        MPI.Alltoall(sendbuf, recvbuf)
-
-        # First axis of recvbuf now identifies source rank.
-        # Source-rank ordering is exactly global x ordering.
-        return recvbuf.reshape(
-            xngrid,
-            ny,
-            zngrid,
+        MPI.Alltoallv(
+            sendbuf,
+            sendcounts,
+            senddispls,
+            recvbuf,
+            recvcounts,
+            recvdispls,
         )
 
-    # General path for unequal slab widths.
-    sendcounts = (
-        nx * nys * zngrid
-    ).astype(np.int64)
-
-    senddispls = np.zeros(MPI.size, dtype=np.int64)
-    senddispls[1:] = np.cumsum(sendcounts[:-1])
-
-    sendbuf = np.empty(
-        int(np.sum(sendcounts)),
-        dtype=f.dtype,
-    )
-
-    # Pack each destination y-slab contiguously.
-    for dest in range(MPI.size):
-        start = senddispls[dest]
-        stop = start + sendcounts[dest]
-
-        sendbuf[start:stop] = (
-            f[:, ysplits1[dest]:ysplits2[dest], :]
-            .reshape(-1)
+        # Reassemble source x-slabs into global x order.
+        fnew = np.empty(
+            (xngrid, ny, zngrid),
+            dtype=f.dtype,
         )
 
-    # This rank owns ny rows in y after the redistribution.
-    # Each source contributes its own x slab.
-    recvcounts = (
-        nxs * ny * zngrid
-    ).astype(np.int64)
+        for source in range(MPI.size):
+            start = recvdispls[source]
+            stop = start + recvcounts[source]
 
-    recvdispls = np.zeros(MPI.size, dtype=np.int64)
-    recvdispls[1:] = np.cumsum(recvcounts[:-1])
+            block = recvbuf[start:stop].reshape(
+                nxs[source],
+                ny,
+                zngrid,
+            )
 
-    recvbuf = np.empty(
-        int(np.sum(recvcounts)),
-        dtype=f.dtype,
-    )
+            fnew[
+                xsplits1[source]:xsplits2[source],
+                :,
+                :
+            ] = block
 
-    MPI.Alltoallv(
-        sendbuf,
-        sendcounts,
-        senddispls,
-        recvbuf,
-        recvcounts,
-        recvdispls,
-    )
-
-    # Reassemble source x-slabs into global x order.
-    fnew = np.empty(
-        (xngrid, ny, zngrid),
-        dtype=f.dtype,
-    )
-
-    for source in range(MPI.size):
-        start = recvdispls[source]
-        stop = start + recvcounts[source]
-
-        block = recvbuf[start:stop].reshape(
-            nxs[source],
-            ny,
-            zngrid,
-        )
-
-        fnew[
-            xsplits1[source]:xsplits2[source],
-            :,
-            :
-        ] = block
-
-    return fnew
+        return fnew
 
 
 
@@ -556,121 +561,122 @@ def redistribute_backward_2D(
             f"received {f.shape}."
         )
 
+    if MPI.size == 1:
+        return np.array(f, copy=True, order="C")
+
     equal_splits = (
         np.all(nxs == nxs[0])
         and np.all(nys == nys[0])
     )
 
-    if equal_splits:
-        # (Nx, ny)
-        #   -> (P, nx, ny)
-        #
-        # The first axis identifies the destination x-rank.
-        sendbuf = np.ascontiguousarray(
-            f.reshape(
-                MPI.size,
-                nx,
-                ny,
+    send_shape = (MPI.size, nx, ny) if equal_splits else (f.size,)
+    with MPI.send_workspace(send_shape, f.dtype) as sendbuf:
+        if equal_splits:
+            # (Nx, ny)
+            #   -> (P, nx, ny)
+            #
+            # The first axis identifies the destination x-rank.
+            source = (
+                f.reshape(
+                    MPI.size,
+                    nx,
+                    ny,
+                )
             )
+            np.copyto(sendbuf, source)
+
+            recvbuf = np.empty_like(sendbuf)
+
+            MPI.Alltoall(
+                sendbuf,
+                recvbuf,
+            )
+
+            # recvbuf has shape
+            # (source_y_rank, nx, ny).
+            #
+            # Rearrange to
+            # (nx, source_y_rank, ny)
+            # and collapse the final two axes into global y ordering.
+            return np.ascontiguousarray(
+                recvbuf.transpose(1, 0, 2)
+            ).reshape(
+                nx,
+                yngrid,
+            )
+
+        # Number of scalar elements sent to each destination rank.
+        sendcounts = (
+            nxs * ny
+        ).astype(np.int64)
+
+        senddispls = np.zeros(
+            MPI.size,
+            dtype=np.int64,
+        )
+        senddispls[1:] = np.cumsum(
+            sendcounts[:-1]
         )
 
-        recvbuf = np.empty_like(sendbuf)
+        # Pack the x-slab belonging to each destination rank.
+        for dest in range(MPI.size):
+            start = senddispls[dest]
+            stop = start + sendcounts[dest]
 
-        MPI.Alltoall(
+            block = (
+                f[
+                    xsplits1[dest]:xsplits2[dest],
+                    :
+                ]
+            )
+            np.copyto(sendbuf[start:stop].reshape(nxs[dest], ny), block)
+
+        # This rank receives one y-slab contribution from every source rank.
+        recvcounts = (
+            nx * nys
+        ).astype(np.int64)
+
+        recvdispls = np.zeros(
+            MPI.size,
+            dtype=np.int64,
+        )
+        recvdispls[1:] = np.cumsum(
+            recvcounts[:-1]
+        )
+
+        recvbuf = np.empty(
+            int(np.sum(recvcounts)),
+            dtype=f.dtype,
+        )
+
+        MPI.Alltoallv(
             sendbuf,
+            sendcounts,
+            senddispls,
             recvbuf,
+            recvcounts,
+            recvdispls,
         )
 
-        # recvbuf has shape
-        # (source_y_rank, nx, ny).
-        #
-        # Rearrange to
-        # (nx, source_y_rank, ny)
-        # and collapse the final two axes into global y ordering.
-        return np.ascontiguousarray(
-            recvbuf.transpose(1, 0, 2)
-        ).reshape(
-            nx,
-            yngrid,
+        fnew = np.empty(
+            (nx, yngrid),
+            dtype=f.dtype,
         )
 
-    # Number of scalar elements sent to each destination rank.
-    sendcounts = (
-        nxs * ny
-    ).astype(np.int64)
+        # Reconstruct global y ordering from source-rank contributions.
+        for source in range(MPI.size):
+            start = recvdispls[source]
+            stop = start + recvcounts[source]
 
-    senddispls = np.zeros(
-        MPI.size,
-        dtype=np.int64,
-    )
-    senddispls[1:] = np.cumsum(
-        sendcounts[:-1]
-    )
+            fnew[
+                :,
+                ysplits1[source]:ysplits2[source],
+            ] = recvbuf[start:stop].reshape(
+                nx,
+                nys[source],
+            )
 
-    sendbuf = np.empty(
-        int(np.sum(sendcounts)),
-        dtype=f.dtype,
-    )
-
-    # Pack the x-slab belonging to each destination rank.
-    for dest in range(MPI.size):
-        start = senddispls[dest]
-        stop = start + sendcounts[dest]
-
-        sendbuf[start:stop] = (
-            f[
-                xsplits1[dest]:xsplits2[dest],
-                :
-            ]
-            .reshape(-1)
-        )
-
-    # This rank receives one y-slab contribution from every source rank.
-    recvcounts = (
-        nx * nys
-    ).astype(np.int64)
-
-    recvdispls = np.zeros(
-        MPI.size,
-        dtype=np.int64,
-    )
-    recvdispls[1:] = np.cumsum(
-        recvcounts[:-1]
-    )
-
-    recvbuf = np.empty(
-        int(np.sum(recvcounts)),
-        dtype=f.dtype,
-    )
-
-    MPI.Alltoallv(
-        sendbuf,
-        sendcounts,
-        senddispls,
-        recvbuf,
-        recvcounts,
-        recvdispls,
-    )
-
-    fnew = np.empty(
-        (nx, yngrid),
-        dtype=f.dtype,
-    )
-
-    # Reconstruct global y ordering from source-rank contributions.
-    for source in range(MPI.size):
-        start = recvdispls[source]
-        stop = start + recvcounts[source]
-
-        fnew[
-            :,
-            ysplits1[source]:ysplits2[source],
-        ] = recvbuf[start:stop].reshape(
-            nx,
-            nys[source],
-        )
-
-    return fnew
+        return fnew
 
 
 def redistribute_backward_3D(
@@ -718,114 +724,115 @@ def redistribute_backward_3D(
             f"received {f.shape}."
         )
 
+    if MPI.size == 1:
+        return np.array(f, copy=True, order="C")
+
     equal_splits = (
         np.all(nxs == nxs[0])
         and np.all(nys == nys[0])
     )
 
-    if equal_splits:
+    send_shape = (MPI.size, nx, ny, zngrid) if equal_splits else (f.size,)
+    with MPI.send_workspace(send_shape, f.dtype) as sendbuf:
+        if equal_splits:
 
-        # (Nx, ny, Nz)
-        #       ↓
-        # (P, nx, ny, Nz)
-        #
-        # First axis identifies destination x-rank.
-        sendbuf = np.ascontiguousarray(
-            f.reshape(
-                MPI.size,
+            # (Nx, ny, Nz)
+            #       ↓
+            # (P, nx, ny, Nz)
+            #
+            # First axis identifies destination x-rank.
+            source = (
+                f.reshape(
+                    MPI.size,
+                    nx,
+                    ny,
+                    zngrid,
+                )
+            )
+            np.copyto(sendbuf, source)
+
+            recvbuf = np.empty_like(sendbuf)
+
+            MPI.Alltoall(sendbuf, recvbuf)
+
+            # recvbuf:
+            # (source_y_rank, nx, ny, Nz)
+            #
+            # Rearrange to:
+            # (nx, source_y_rank, ny, Nz)
+            #
+            # then collapse source_y_rank × ny -> Ny.
+            return np.ascontiguousarray(
+                recvbuf.transpose(1, 0, 2, 3)
+            ).reshape(
                 nx,
-                ny,
+                yngrid,
                 zngrid,
             )
+
+        # General unequal-slab case.
+        sendcounts = (
+            nxs * ny * zngrid
+        ).astype(np.int64)
+
+        senddispls = np.zeros(MPI.size, dtype=np.int64)
+        senddispls[1:] = np.cumsum(sendcounts[:-1])
+
+        # Send each destination its x slab.
+        for dest in range(MPI.size):
+            start = senddispls[dest]
+            stop = start + sendcounts[dest]
+
+            block = (
+                f[xsplits1[dest]:xsplits2[dest], :, :]
+            )
+            np.copyto(sendbuf[start:stop].reshape(nxs[dest], ny, zngrid), block)
+
+        # Every source contributes its y slab to this x slab.
+        recvcounts = (
+            nx * nys * zngrid
+        ).astype(np.int64)
+
+        recvdispls = np.zeros(MPI.size, dtype=np.int64)
+        recvdispls[1:] = np.cumsum(recvcounts[:-1])
+
+        recvbuf = np.empty(
+            int(np.sum(recvcounts)),
+            dtype=f.dtype,
         )
 
-        recvbuf = np.empty_like(sendbuf)
-
-        MPI.Alltoall(sendbuf, recvbuf)
-
-        # recvbuf:
-        # (source_y_rank, nx, ny, Nz)
-        #
-        # Rearrange to:
-        # (nx, source_y_rank, ny, Nz)
-        #
-        # then collapse source_y_rank × ny -> Ny.
-        return np.ascontiguousarray(
-            recvbuf.transpose(1, 0, 2, 3)
-        ).reshape(
-            nx,
-            yngrid,
-            zngrid,
+        MPI.Alltoallv(
+            sendbuf,
+            sendcounts,
+            senddispls,
+            recvbuf,
+            recvcounts,
+            recvdispls,
         )
 
-    # General unequal-slab case.
-    sendcounts = (
-        nxs * ny * zngrid
-    ).astype(np.int64)
-
-    senddispls = np.zeros(MPI.size, dtype=np.int64)
-    senddispls[1:] = np.cumsum(sendcounts[:-1])
-
-    sendbuf = np.empty(
-        int(np.sum(sendcounts)),
-        dtype=f.dtype,
-    )
-
-    # Send each destination its x slab.
-    for dest in range(MPI.size):
-        start = senddispls[dest]
-        stop = start + sendcounts[dest]
-
-        sendbuf[start:stop] = (
-            f[xsplits1[dest]:xsplits2[dest], :, :]
-            .reshape(-1)
+        fnew = np.empty(
+            (nx, yngrid, zngrid),
+            dtype=f.dtype,
         )
 
-    # Every source contributes its y slab to this x slab.
-    recvcounts = (
-        nx * nys * zngrid
-    ).astype(np.int64)
+        # Reconstruct global y ordering from source-rank order.
+        for source in range(MPI.size):
+            start = recvdispls[source]
+            stop = start + recvcounts[source]
 
-    recvdispls = np.zeros(MPI.size, dtype=np.int64)
-    recvdispls[1:] = np.cumsum(recvcounts[:-1])
+            block = recvbuf[start:stop].reshape(
+                nx,
+                nys[source],
+                zngrid,
+            )
 
-    recvbuf = np.empty(
-        int(np.sum(recvcounts)),
-        dtype=f.dtype,
-    )
+            fnew[
+                :,
+                ysplits1[source]:ysplits2[source],
+                :
+            ] = block
 
-    MPI.Alltoallv(
-        sendbuf,
-        sendcounts,
-        senddispls,
-        recvbuf,
-        recvcounts,
-        recvdispls,
-    )
-
-    fnew = np.empty(
-        (nx, yngrid, zngrid),
-        dtype=f.dtype,
-    )
-
-    # Reconstruct global y ordering from source-rank order.
-    for source in range(MPI.size):
-        start = recvdispls[source]
-        stop = start + recvcounts[source]
-
-        block = recvbuf[start:stop].reshape(
-            nx,
-            nys[source],
-            zngrid,
-        )
-
-        fnew[
-            :,
-            ysplits1[source]:ysplits2[source],
-            :
-        ] = block
-
-    return fnew
+        return fnew
 
 
 def mpi_fft2D(
@@ -1372,3 +1379,253 @@ def mpi_idst3D(
     # fft along z
     f = slab_idst1D(_f_fourier, zboxsize, zngrid, axis=2, type=type)
     return f
+
+
+
+def slab_rfft1D(
+    f_real: np.ndarray, boxsize: float, ngrid: int, axis: int = -1
+) -> np.ndarray:
+    """
+    Performs forward real-to-complex FFT along a complete slab axis.
+
+    Parameters
+    ----------
+    f_real : ndarray
+        Real space data. The transformed axis must have length ``ngrid``.
+    boxsize : float
+        Box size along the transformed axis.
+    ngrid : int
+        Original real space grid division along the transformed axis.
+    axis : int, optional
+        Axis to perform the transform. Default is -1.
+
+    Returns
+    -------
+    f_fourier : ndarray
+        Fourier modes with axis length ``ngrid // 2 + 1``.
+
+    Notes
+    -----
+    The input is preserved. The transform uses SHIFT normalisation.
+    """
+    if f_real.shape[axis] != ngrid:
+        raise ValueError("Local axis length does not match the real-space grid.")
+    return rfft1D(f_real, boxsize, axis=axis)
+
+
+def slab_irfft1D(
+    f_fourier: np.ndarray, boxsize: float, ngrid: int, axis: int = -1
+) -> np.ndarray:
+    """
+    Performs backward complex-to-real FFT along a complete slab axis.
+
+    Parameters
+    ----------
+    f_fourier : ndarray
+        Half-spectrum Fourier modes.
+    boxsize : float
+        Box size along the transformed axis.
+    ngrid : int
+        Original real space grid division along the transformed axis.
+    axis : int, optional
+        Axis to perform the transform. Default is -1.
+
+    Returns
+    -------
+    f_real : ndarray
+        Reconstructed real space data.
+
+    Notes
+    -----
+    The input is preserved. The transform uses SHIFT normalisation.
+    """
+    return irfft1D(f_fourier, boxsize, ngrid, axis=axis)
+
+
+def _mpi_rfft(f, boxsize, ngrid, MPI, ndim, inverse=False):
+    """
+    Computes a distributed real FFT or its inverse with one redistribution.
+
+    Parameters
+    ----------
+    f : ndarray
+        Local real space x slab or half-spectrum Fourier y slab.
+    boxsize : float or list
+        Box size or a list of the dimensions of each axis.
+    ngrid : int or list
+        Original real space grid dimensions.
+    MPI : object
+        MPIutils MPI object.
+    ndim : int
+        Number of transformed dimensions, either 2 or 3.
+    inverse : bool, optional
+        Perform a backward transform if True. Default is False.
+
+    Returns
+    -------
+    result : ndarray
+        Fourier y slab or reconstructed real space x slab.
+    """
+    boxes, shape = _rfft_geometry(boxsize, ngrid, ndim)
+    spectral_shape = (*shape[:-1], shape[-1] // 2 + 1)
+    # Real-space data is split in x; Fourier data is split in y. In 2D the
+    # distributed y axis itself is shortened, so split its spectral length.
+    distributed_axis = 1 if inverse else 0
+    distributed_shape = spectral_shape if inverse else shape
+    start, stop = MPI.split(distributed_shape[distributed_axis])
+    expected = list(distributed_shape)
+    expected[distributed_axis] = int(stop[MPI.rank] - start[MPI.rank])
+    f = np.asarray(f)
+    if f.shape != tuple(expected):
+        raise ValueError(f"Expected local shape {tuple(expected)}, received {f.shape}.")
+
+    if inverse:
+        result = slab_ifft1D(f, boxes[0], shape[0], axis=0)
+        if ndim == 2:
+            result = redistribute_backward_2D(result, spectral_shape, MPI)
+        else:
+            result = redistribute_backward_3D(result, spectral_shape, MPI)
+            result = slab_ifft1D(result, boxes[1], shape[1], axis=1)
+        return slab_irfft1D(result, boxes[-1], shape[-1], axis=-1)
+
+    result = slab_rfft1D(f, boxes[-1], shape[-1], axis=-1)
+    if ndim == 2:
+        result = redistribute_forward_2D(result, spectral_shape, MPI)
+    else:
+        result = slab_fft1D(result, boxes[1], shape[1], axis=1)
+        result = redistribute_forward_3D(result, spectral_shape, MPI)
+    return slab_fft1D(result, boxes[0], shape[0], axis=0)
+
+
+def mpi_rfft2D(
+    f_real: np.ndarray, boxsize: Union[float, list], ngrid: Union[int, list], MPI: type
+) -> np.ndarray:
+    """
+    Performs MPI forward real-to-complex FFT in 2D.
+
+    Parameters
+    ----------
+    f_real : ndarray
+        Real space x slab with shape ``(nx_local, Ny)``.
+    boxsize : float or list
+        Box size or a list of the dimensions of each axis.
+    ngrid : int or list
+        Original real space grid division along one axis or a list for each
+        axis. A scalar denotes equal grid dimensions.
+    MPI : object
+        MPIutils MPI object.
+
+    Returns
+    -------
+    f_fourier : ndarray
+        Fourier y slab with shape ``(Nx, ny_half_local)``.
+
+    Notes
+    -----
+    Ranks split ``Ny // 2 + 1`` along the Fourier y axis.
+    Each transform performs one redistribution and uses the persistent send
+    workspace. Inputs and previously returned fields are preserved.
+    Float32 and float64 inputs give complex64 and complex128 modes.
+    Use ``mpi_kgrid2D_rfft`` for matching local Fourier modes.
+    """
+    return _mpi_rfft(f_real, boxsize, ngrid, MPI, 2)
+
+
+def mpi_irfft2D(
+    f_fourier: np.ndarray, boxsize: Union[float, list], ngrid: Union[int, list], MPI: type
+) -> np.ndarray:
+    """
+    Performs MPI backward complex-to-real FFT in 2D.
+
+    Parameters
+    ----------
+    f_fourier : ndarray
+        Local Fourier y slab with shape ``(Nx, ny_half_local)``.
+    boxsize : float or list
+        Box size or a list of the dimensions of each axis.
+    ngrid : int or list
+        Original real space grid division along one axis or a list for each
+        axis. A scalar denotes equal grid dimensions.
+    MPI : object
+        MPIutils MPI object.
+
+    Returns
+    -------
+    f_real : ndarray
+        Real space x slab with shape ``(nx_local, Ny)``.
+
+    Notes
+    -----
+    Ranks split ``Ny // 2 + 1`` along the Fourier y axis.
+    Each transform performs one redistribution and uses the persistent send
+    workspace. Inputs and previously returned fields are preserved.
+    The original grid dimensions are required for odd and even grids.
+    """
+    return _mpi_rfft(f_fourier, boxsize, ngrid, MPI, 2, inverse=True)
+
+
+def mpi_rfft3D(
+    f_real: np.ndarray, boxsize: Union[float, list], ngrid: Union[int, list], MPI: type
+) -> np.ndarray:
+    """
+    Performs MPI forward real-to-complex FFT in 3D.
+
+    Parameters
+    ----------
+    f_real : ndarray
+        Real space x slab with shape ``(nx_local, Ny, Nz)``.
+    boxsize : float or list
+        Box size or a list of the dimensions of each axis.
+    ngrid : int or list
+        Original real space grid division along one axis or a list for each
+        axis. A scalar denotes equal grid dimensions.
+    MPI : object
+        MPIutils MPI object.
+
+    Returns
+    -------
+    f_fourier : ndarray
+        Fourier y slab with shape ``(Nx, ny_local, Nz // 2 + 1)``.
+
+    Notes
+    -----
+    Ranks split the full ``Ny`` axis; the z axis is shortened.
+    Each transform performs one redistribution and uses the persistent send
+    workspace. Inputs and previously returned fields are preserved.
+    Float32 and float64 inputs give complex64 and complex128 modes.
+    Use ``mpi_kgrid3D_rfft`` for matching local Fourier modes.
+    """
+    return _mpi_rfft(f_real, boxsize, ngrid, MPI, 3)
+
+
+def mpi_irfft3D(
+    f_fourier: np.ndarray, boxsize: Union[float, list], ngrid: Union[int, list], MPI: type
+) -> np.ndarray:
+    """
+    Performs MPI backward complex-to-real FFT in 3D.
+
+    Parameters
+    ----------
+    f_fourier : ndarray
+        Local Fourier y slab with shape ``(Nx, ny_local, Nz // 2 + 1)``.
+    boxsize : float or list
+        Box size or a list of the dimensions of each axis.
+    ngrid : int or list
+        Original real space grid division along one axis or a list for each
+        axis. A scalar denotes equal grid dimensions.
+    MPI : object
+        MPIutils MPI object.
+
+    Returns
+    -------
+    f_real : ndarray
+        Real space x slab with shape ``(nx_local, Ny, Nz)``.
+
+    Notes
+    -----
+    Ranks split the full ``Ny`` axis; the z axis is shortened.
+    Each transform performs one redistribution and uses the persistent send
+    workspace. Inputs and previously returned fields are preserved.
+    The original grid dimensions are required for odd and even grids.
+    """
+    return _mpi_rfft(f_fourier, boxsize, ngrid, MPI, 3, inverse=True)

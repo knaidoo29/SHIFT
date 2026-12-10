@@ -50,7 +50,7 @@ jobs:
       - name: Run standard tests with coverage
         run: |
           coverage erase
-          coverage run --parallel-mode -m pytest tests/normal_tests
+          coverage run --branch --parallel-mode -m pytest tests/normal_tests
 
       - name: Run MPI tests with coverage
         if: matrix.python-version == '3.12'
@@ -59,11 +59,11 @@ jobs:
         run: |
           # Serial MPI execution
           mpirun -n 1 --oversubscribe \
-            coverage run --parallel-mode -m pytest -q tests/mpi_tests
+            coverage run --branch --parallel-mode -m pytest -q tests/mpi_tests
 
           # Parallel MPI execution
           mpirun -n 3 --oversubscribe \
-            coverage run --parallel-mode -m pytest -q tests/mpi_tests
+            coverage run --branch --parallel-mode -m pytest -q tests/mpi_tests
 
       - name: Generate coverage report
         if: success()
@@ -71,6 +71,13 @@ jobs:
           coverage combine
           coverage report -m
           coverage xml -o coverage.xml
+
+      - name: Enforce complete coverage including MPI real FFTs
+        if: success() && matrix.python-version == '3.12'
+        run: |
+          coverage report --fail-under=100
+          coverage json -o coverage.json
+          python tests/check_rfft_coverage.py coverage.json
 
       - name: Save coverage to summary
         if: success()

@@ -2,13 +2,13 @@ import sys
 import vinfo
 from datetime import date
 
-version = vinfo.version
-release = vinfo.release
+major = vinfo.major
+minor = vinfo.minor
 patch = vinfo.patch
 
-def get_vstr(version, release, patch):
-    vstr = str(version) + '.'
-    vstr += str(release) + '.'
+def get_vstr(major, minor, patch):
+    vstr = str(major) + '.'
+    vstr += str(minor) + '.'
     vstr += str(patch)
     return vstr
 
@@ -22,34 +22,34 @@ if __name__ == "__main__":
     print("Running Version Controller")
     print("--------------------------")
 
-    vstr_before = get_vstr(version, release, patch)
+    vstr_before = get_vstr(major, minor, patch)
 
     mode = str(sys.argv[1])
 
     if mode == 'patch':
         patch += 1
-    elif mode == 'release':
+    elif mode == 'minor':
         patch = 0
-        release += 1
-    elif mode == 'version':
+        minor += 1
+    elif mode == 'major':
         patch = 0
-        release = 0
-        version += 1
+        minor = 0
+        major += 1
     elif mode == 'test':
         pass
 
     print("")
     print("Mode = ", mode)
 
-    vstr_after = get_vstr(version, release, patch)
+    vstr_after = get_vstr(major, minor, patch)
 
     print("")
     print("Current version:", vstr_before)
     print("Updated version:", vstr_after)
 
     with open('vinfo.py', 'w') as file:
-        file.write('version='+str(version)+'\n')
-        file.write('release='+str(release)+'\n')
+        file.write('major='+str(major)+'\n')
+        file.write('minor='+str(minor)+'\n')
         file.write('patch='+str(patch)+'\n')
         file.write('vstr="'+vstr_after+'"\n')
     

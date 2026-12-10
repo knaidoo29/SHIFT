@@ -221,6 +221,9 @@ The corresponding Fourier grid is slightly different for the DCT/DST and can be 
   # in 3D
   kx3D, ky3D, kz3D = shift.cart.mpi_kgrid3D_dst(boxsize, ngrid, MPI)
 
+For real-to-complex transforms and matching half-spectrum modes, see
+:doc:`real_fft`.
+
 Cartesian MPI FFT API
 =====================
 
@@ -228,4 +231,5 @@ Cartesian MPI FFT API
   :maxdepth: 2
 
   api_mpi_cart
+  mpi_workspaces
 

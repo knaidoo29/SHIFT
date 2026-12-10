@@ -3,6 +3,7 @@ import numpy as np
 from typing import Tuple, Union
 
 from . import utils
+from .utils import _rfft_geometry
 
 
 def kgrid1D(boxsize: float, ngrid: int, dtype: np.dtype = np.float64) -> np.ndarray:
@@ -386,3 +387,128 @@ def kgrid3D_dst(
     # Create Fourier grid
     kx3D, ky3D, kz3D = np.meshgrid(kx, ky, kz, indexing="ij")
     return kx3D, ky3D, kz3D
+
+
+
+def kgrid1D_rfft(boxsize: float, ngrid: int, dtype: np.dtype = np.float64) -> np.ndarray:
+    """
+    Returns the Fourier modes for a real FFT on a 1D cartesian grid.
+
+    Parameters
+    ----------
+    boxsize : float
+        Box size.
+    ngrid : int
+        Original real space grid division along one axis.
+    dtype : np.dtype, optional
+        Floating data type of the output arrays. Default is np.float64.
+
+    Returns
+    -------
+    k : array
+        Non-negative angular Fourier modes.
+
+    Notes
+    -----
+    Mode spacing is ``2*pi / boxsize`` along each axis. The final axis
+    contains non-negative frequencies, including a positive Nyquist mode
+    for even grids. Other axes retain signed FFT ordering.
+    """
+    boxes, shape = _rfft_geometry(boxsize, ngrid, 1)
+    if not np.issubdtype(np.dtype(dtype), np.floating):
+        raise TypeError("Fourier modes require a floating dtype.")
+    k = np.arange(shape[0] // 2 + 1, dtype=dtype)
+    k *= utils.get_kf(boxes[0])
+    return k
+
+
+def _rfft_axes(boxsize, ngrid, ndim, dtype):
+    """
+    Constructs one-dimensional angular mode vectors for a real FFT.
+
+    Parameters
+    ----------
+    boxsize : float or list
+        Box size or a list of the dimensions of each axis.
+    ngrid : int or list
+        Original real space grid dimensions.
+    ndim : int
+        Number of grid dimensions.
+    dtype : np.dtype
+        Floating data type of the output vectors.
+
+    Returns
+    -------
+    axes : list of ndarray
+        Signed full-axis vectors followed by a non-negative final-axis vector.
+    """
+    boxes, shape = _rfft_geometry(boxsize, ngrid, ndim)
+    if not np.issubdtype(np.dtype(dtype), np.floating):
+        raise TypeError("Fourier modes require a floating dtype.")
+    axes = [kgrid1D(boxes[i], shape[i], dtype=dtype) for i in range(ndim - 1)]
+    axes.append(kgrid1D_rfft(boxes[-1], shape[-1], dtype=dtype))
+    return axes
+
+
+def kgrid2D_rfft(
+    boxsize: Union[float, list], ngrid: Union[int, list], dtype: np.dtype = np.float64
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Returns the Fourier modes for a real FFT on a 2D cartesian grid.
+
+    Parameters
+    ----------
+    boxsize : float or list
+        Box size or a list of the dimensions of each axis.
+    ngrid : int or list
+        Original real space grid division along one axis or a list for each axis.
+    dtype : np.dtype, optional
+        Floating data type of the output arrays. Default is np.float64.
+
+    Returns
+    -------
+    kx2D : array
+        Fourier x-mode.
+    ky2D : array
+        Fourier y-mode.
+
+    Notes
+    -----
+    Mode spacing is ``2*pi / boxsize`` along each axis. The final axis
+    contains non-negative frequencies, including a positive Nyquist mode
+    for even grids. Other axes retain signed FFT ordering.
+    """
+    return tuple(np.meshgrid(*_rfft_axes(boxsize, ngrid, 2, dtype), indexing="ij"))
+
+
+def kgrid3D_rfft(
+    boxsize: Union[float, list], ngrid: Union[int, list], dtype: np.dtype = np.float64
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Returns the Fourier modes for a real FFT on a 3D cartesian grid.
+
+    Parameters
+    ----------
+    boxsize : float or list
+        Box size or a list of the dimensions of each axis.
+    ngrid : int or list
+        Original real space grid division along one axis or a list for each axis.
+    dtype : np.dtype, optional
+        Floating data type of the output arrays. Default is np.float64.
+
+    Returns
+    -------
+    kx3D : array
+        Fourier x-mode.
+    ky3D : array
+        Fourier y-mode.
+    kz3D : array
+        Fourier z-mode.
+
+    Notes
+    -----
+    Mode spacing is ``2*pi / boxsize`` along each axis. The final axis
+    contains non-negative frequencies, including a positive Nyquist mode
+    for even grids. Other axes retain signed FFT ordering.
+    """
+    return tuple(np.meshgrid(*_rfft_axes(boxsize, ngrid, 3, dtype), indexing="ij"))

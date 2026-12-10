@@ -1,4 +1,4 @@
-version=1
-release=2
-patch=2
-vstr="1.2.2"
+major=1
+minor=3
+patch=0
+vstr="1.3.0"
